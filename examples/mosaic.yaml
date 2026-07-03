@@ -1,0 +1,15 @@
+regions:
+  - start: "00:00:02.000"
+    end: "00:00:08.500"
+    x: 120
+    y: 80
+    width: 320
+    height: 180
+    block_size: 18
+  - start: 12.0
+    end: 18.0
+    x: 640
+    y: 360
+    w: 240
+    h: 120
+    block_size: 16

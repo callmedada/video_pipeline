@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "youtube-mosaic-translator"
+version = "0.1.0"
+description = "Download authorized YouTube videos, apply mosaic regions, translate Chinese audio to English dubbing, and remux the result."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "openai",
+  "opencv-python",
+  "PyYAML",
+  "yt-dlp",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest",
+]
+
+[project.scripts]
+youtube-mosaic-translator = "youtube_mosaic_translator.cli:main"
+youtube-remove-subtitles = "youtube_mosaic_translator.remove_subtitles_cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
