@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+from datetime import date
 from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 from openai import OpenAI
 
 from .audio_translate import (
+    correct_transcript,
     extract_audio,
     transcribe_audio,
     translate_segments,
@@ -14,6 +23,7 @@ from .audio_translate import (
     write_translation_text,
 )
 from .config import load_mosaic_config
+from .subtitle_detect import detect_subtitle_regions, detect_watermark_regions
 from .downloader import download_youtube_video
 from .mosaic import apply_mosaic
 from .subtitle_remover import VSR_INPAINT_MODES, default_vsr_path, default_vsr_python, remove_subtitles_with_vsr
@@ -23,6 +33,9 @@ from .video_mux import mux_dubbed_video
 
 
 def main() -> None:
+    import sys
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(run())
 
 
@@ -46,11 +59,14 @@ def build_parser() -> argparse.ArgumentParser:
             "translate Chinese audio to English dubbing, and output a dubbed video."
         ),
     )
-    parser.add_argument("--url", required=True, help="YouTube video URL to process.")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--url", help="YouTube video URL to download and process.")
+    source.add_argument("--input", type=Path, help="Local video file to process (skips download).")
     parser.add_argument(
         "--mosaic-config",
         type=Path,
-        help="YAML file describing mosaic regions.",
+        default=None,
+        help="YAML file describing mosaic regions. Omit to skip mosaic step.",
     )
     parser.add_argument(
         "--remove-subtitles-only",
@@ -91,22 +107,64 @@ def build_parser() -> argparse.ArgumentParser:
         default="soft",
         help="Use a selectable subtitle track or burn subtitles into the video.",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path("output"), help="Output directory.")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory. Default: output/<date>_<uploader>_<bvid> (parsed from --input filename).",
+    )
     parser.add_argument("--transcription-model", default="whisper-1", help="OpenAI transcription model.")
+    parser.add_argument("--correction-model", default="gpt-4o", help="OpenAI model for transcript correction (default: gpt-4o for better accuracy).")
     parser.add_argument("--translation-model", default="gpt-4o-mini", help="OpenAI translation model.")
     parser.add_argument("--tts-model", default="gpt-4o-mini-tts", help="OpenAI TTS model.")
+    parser.add_argument(
+        "--whisper-prompt",
+        default=None,
+        help="Hint text passed to Whisper to improve transcription accuracy. "
+             "Omit to disable (safer for multi-topic videos). "
+             "Pass the video title to fix homophone errors on single-topic videos.",
+    )
     return parser
 
 
+def _title_from_path(video_path: Path) -> str | None:
+    """Extract the title portion from a yt-dlp filename: {uploader}_{id}_{title}.ext"""
+    stem = video_path.stem
+    m = re.search(r"BV[0-9A-Za-z]{10}_(.+)$", stem)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def _infer_output_dir(args: argparse.Namespace) -> Path:
+    if args.output_dir is not None:
+        return args.output_dir.resolve()
+    if args.input:
+        stem = Path(args.input).stem
+        m = re.search(r"(BV[0-9A-Za-z]{10})", stem)
+        if m:
+            bvid = m.group(1)
+            uploader = stem[: m.start()].rstrip("_")
+            folder = f"{date.today().isoformat()}_{uploader}_{bvid}"
+            return (Path("output") / folder).resolve()
+    return Path("output").resolve()
+
+
 def _run_pipeline(args: argparse.Namespace) -> None:
-    output_dir = args.output_dir.resolve()
+    output_dir = _infer_output_dir(args)
     work_dir = output_dir / "work"
     download_dir = work_dir / "download"
     output_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    print("Downloading video...")
-    source_video = download_youtube_video(args.url, download_dir)
+    if args.input:
+        source_video = args.input.resolve()
+        if not source_video.exists():
+            raise RuntimeError(f"Input file not found: {source_video}")
+        print(f"Using local video: {source_video}")
+    else:
+        print("Downloading video...")
+        source_video = download_youtube_video(args.url, download_dir)
 
     if args.remove_subtitles_only:
         print("Removing hard subtitles with video-subtitle-remover...")
@@ -124,13 +182,34 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         print(f"No-subtitles video: {no_subtitles_video}")
         return
 
-    if args.mosaic_config is None:
-        raise RuntimeError("--mosaic-config is required unless --remove-subtitles-only is used")
     if not os.getenv("OPENAI_API_KEY"):
         raise RuntimeError("OPENAI_API_KEY is not set")
 
-    regions = load_mosaic_config(args.mosaic_config)
+    regions = load_mosaic_config(args.mosaic_config) if args.mosaic_config else []
+
+    print("Detecting subtitle regions...")
+    detected = detect_subtitle_regions(source_video)
+    if detected:
+        print(f"  Found {len(detected)} subtitle segment(s):")
+        for r in detected:
+            print(f"    y={r.y}-{r.y+r.height}  t={r.start:.1f}s-{r.end:.1f}s")
+    else:
+        print("  No subtitle bands detected.")
+    regions = regions + detected
+
+    print("Detecting watermark regions...")
+    watermarks = detect_watermark_regions(source_video)
+    if watermarks:
+        print(f"  Found {len(watermarks)} watermark region(s):")
+        for w in watermarks:
+            print(f"    x={w.x}-{w.x+w.width}  y={w.y}-{w.y+w.height}")
+    else:
+        print("  No watermarks detected.")
+    regions = regions + watermarks
+
     client = OpenAI()
+
+    whisper_prompt = args.whisper_prompt
 
     print("Extracting source audio...")
     source_audio = extract_audio(source_video, work_dir / "source_audio.m4a")
@@ -141,7 +220,11 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         source_audio,
         source_language=args.source_language,
         model=args.transcription_model,
+        prompt=whisper_prompt,
     )
+
+    print("Correcting transcript...")
+    transcript_segments = correct_transcript(client, transcript_segments, model=args.correction_model)
     transcript_json = write_segments_json(transcript_segments, output_dir / "transcript_source.json")
 
     print("Translating transcript...")
@@ -167,12 +250,15 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         model=args.tts_model,
     )
 
-    print("Applying mosaic regions...")
-    mosaic_video = apply_mosaic(source_video, output_dir / "mosaic_video.mp4", regions)
+    if regions:
+        print("Applying mosaic regions...")
+        video_for_mux = apply_mosaic(source_video, output_dir / "mosaic_video.mp4", regions)
+    else:
+        video_for_mux = source_video
 
     print("Combining video, dubbing audio, and subtitles...")
     final_video = mux_dubbed_video(
-        video_path=mosaic_video,
+        video_path=video_for_mux,
         audio_path=dubbed_audio,
         subtitles_path=subtitles_path,
         output_path=output_dir / "final_en_dub.mp4",
@@ -187,5 +273,6 @@ def _run_pipeline(args: argparse.Namespace) -> None:
     print(f"Translation text: {translation_text}")
     print(f"Subtitles: {subtitles_path}")
     print(f"English dubbing audio: {dubbed_audio}")
-    print(f"Mosaic video: {mosaic_video}")
+    if regions:
+        print(f"Mosaic video: {video_for_mux}")
     print(f"Final video: {final_video}")
