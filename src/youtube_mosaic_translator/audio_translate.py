@@ -40,14 +40,18 @@ def transcribe_audio(
     *,
     source_language: str = "zh",
     model: str = "whisper-1",
+    prompt: str | None = None,
 ) -> list[TranscriptSegment]:
     with audio_path.open("rb") as audio_file:
-        response = client.audio.transcriptions.create(
+        kwargs: dict = dict(
             model=model,
             file=audio_file,
             language=source_language,
             response_format="verbose_json",
         )
+        if prompt:
+            kwargs["prompt"] = prompt
+        response = client.audio.transcriptions.create(**kwargs)
 
     segments_payload = getattr(response, "segments", None)
     if segments_payload:
@@ -68,6 +72,54 @@ def transcribe_audio(
     if not segments:
         raise RuntimeError("OpenAI transcription returned no text")
     return segments
+
+
+def correct_transcript(
+    client: OpenAI,
+    segments: list[TranscriptSegment],
+    *,
+    model: str = "gpt-4o-mini",
+) -> list[TranscriptSegment]:
+    """Use GPT to fix homophone and transcription errors in Chinese text before translation."""
+    payload = [{"id": index, "text": segment.text} for index, segment in enumerate(segments)]
+    response = client.chat.completions.create(
+        model=model,
+        temperature=0,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are proofreading a Chinese speech-to-text transcript where individual "
+                    "characters are frequently wrong due to homophone confusion.\n\n"
+                    "Steps:\n"
+                    "1. Read ALL segments to understand the topic(s) of the video.\n"
+                    "2. For each segment, identify any word that is nonsensical in context.\n"
+                    "3. Replace the wrong character with the correct homophone that makes sense.\n"
+                    "   Common confusions: 吸↔袭, 井↔警, 菌↔军, 碱↔检, 肛↔肠.\n"
+                    "   Example: '吸警' means nothing → '袭警' means 'assault on police' ✓\n"
+                    "   Example: '吸菌' means nothing → '袭军' means 'assault on military' ✓\n"
+                    "4. Do not paraphrase. Only fix misrecognized characters.\n"
+                    "5. Keep all segment ids unchanged.\n"
+                    "Return ONLY a JSON array: [{\"id\": 0, \"text\": \"corrected\"}, ...]"
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(payload, ensure_ascii=False),
+            },
+        ],
+    )
+    raw_text = response.choices[0].message.content or ""
+    corrections = _parse_translation_json(raw_text)
+    by_id = {int(item["id"]): str(item["text"]).strip() for item in corrections}
+    return [
+        TranscriptSegment(
+            start=segment.start,
+            end=segment.end,
+            text=by_id.get(index, segment.text),
+        )
+        for index, segment in enumerate(segments)
+    ]
 
 
 def translate_segments(
