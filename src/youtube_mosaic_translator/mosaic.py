@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
-
 from .config import MosaicRegion
 
 
@@ -30,6 +28,11 @@ def clip_region(region: MosaicRegion, frame_width: int, frame_height: int) -> Cl
 
 
 def apply_mosaic(input_video: Path, output_video: Path, regions: list[MosaicRegion]) -> Path:
+    try:
+        import cv2
+    except ImportError:
+        raise RuntimeError("opencv-contrib-python is required: pip install opencv-contrib-python")
+
     capture = cv2.VideoCapture(str(input_video))
     if not capture.isOpened():
         raise RuntimeError(f"failed to open video: {input_video}")
@@ -74,6 +77,8 @@ def apply_mosaic(input_video: Path, output_video: Path, regions: list[MosaicRegi
 
 
 def _apply_region_mosaic(frame, region: MosaicRegion) -> None:
+    import cv2
+
     frame_height, frame_width = frame.shape[:2]
     clipped = clip_region(region, frame_width, frame_height)
     if clipped is None:

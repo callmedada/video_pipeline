@@ -79,39 +79,43 @@ def correct_transcript(
     segments: list[TranscriptSegment],
     *,
     model: str = "gpt-4o-mini",
+    batch_size: int = 40,
 ) -> list[TranscriptSegment]:
     """Use GPT to fix homophone and transcription errors in Chinese text before translation."""
-    payload = [{"id": index, "text": segment.text} for index, segment in enumerate(segments)]
-    response = client.chat.completions.create(
-        model=model,
-        temperature=0,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are proofreading a Chinese speech-to-text transcript where individual "
-                    "characters are frequently wrong due to homophone confusion.\n\n"
-                    "Steps:\n"
-                    "1. Read ALL segments to understand the topic(s) of the video.\n"
-                    "2. For each segment, identify any word that is nonsensical in context.\n"
-                    "3. Replace the wrong character with the correct homophone that makes sense.\n"
-                    "   Common confusions: 吸↔袭, 井↔警, 菌↔军, 碱↔检, 肛↔肠.\n"
-                    "   Example: '吸警' means nothing → '袭警' means 'assault on police' ✓\n"
-                    "   Example: '吸菌' means nothing → '袭军' means 'assault on military' ✓\n"
-                    "4. Do not paraphrase. Only fix misrecognized characters.\n"
-                    "5. Keep all segment ids unchanged.\n"
-                    "Return ONLY a JSON array: [{\"id\": 0, \"text\": \"corrected\"}, ...]"
-                ),
-            },
-            {
-                "role": "user",
-                "content": json.dumps(payload, ensure_ascii=False),
-            },
-        ],
-    )
-    raw_text = response.choices[0].message.content or ""
-    corrections = _parse_translation_json(raw_text)
-    by_id = {int(item["id"]): str(item["text"]).strip() for item in corrections}
+    by_id: dict[int, str] = {}
+    for start in range(0, len(segments), batch_size):
+        chunk = segments[start : start + batch_size]
+        payload = [{"id": start + index, "text": segment.text} for index, segment in enumerate(chunk)]
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are proofreading a Chinese speech-to-text transcript where individual "
+                        "characters are frequently wrong due to homophone confusion.\n\n"
+                        "Steps:\n"
+                        "1. Read ALL segments to understand the topic(s) of the video.\n"
+                        "2. For each segment, identify any word that is nonsensical in context.\n"
+                        "3. Replace the wrong character with the correct homophone that makes sense.\n"
+                        "   Common confusions: 吸↔袭, 井↔警, 菌↔军, 碱↔检, 肛↔肠.\n"
+                        "   Example: '吸警' means nothing → '袭警' means 'assault on police' ✓\n"
+                        "   Example: '吸菌' means nothing → '袭军' means 'assault on military' ✓\n"
+                        "4. Do not paraphrase. Only fix misrecognized characters.\n"
+                        "5. Keep all segment ids unchanged.\n"
+                        "Return ONLY a JSON array: [{\"id\": 0, \"text\": \"corrected\"}, ...]"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(payload, ensure_ascii=False),
+                },
+            ],
+        )
+        raw_text = response.choices[0].message.content or ""
+        corrections = _parse_translation_json(raw_text)
+        by_id.update({int(item["id"]): str(item["text"]).strip() for item in corrections})
+
     return [
         TranscriptSegment(
             start=segment.start,
@@ -128,36 +132,48 @@ def translate_segments(
     *,
     target_language: str = "en",
     model: str = "gpt-4o-mini",
+    batch_size: int = 40,
 ) -> list[TranscriptSegment]:
-    payload = [{"id": index, "text": segment.text} for index, segment in enumerate(segments)]
-    response = client.chat.completions.create(
-        model=model,
-        temperature=0,
-        messages=[
+    by_id: dict[int, str] = {}
+    for start in range(0, len(segments), batch_size):
+        chunk = segments[start : start + batch_size]
+        payload = [
             {
-                "role": "system",
-                "content": (
-                    "Translate transcript segments into natural spoken English for dubbing. "
-                    "Preserve the input ids exactly. Return only JSON in this shape: "
-                    "[{\"id\": 0, \"text\": \"translated text\"}]."
-                ),
-            },
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "target_language": target_language,
-                        "segments": payload,
-                    },
-                    ensure_ascii=False,
-                ),
-            },
-        ],
-    )
-    raw_text = response.choices[0].message.content or ""
-    translations = _parse_translation_json(raw_text)
+                "id": start + index,
+                "text": segment.text,
+                "duration_seconds": round(max(segment.end - segment.start, 0.0), 2),
+            }
+            for index, segment in enumerate(chunk)
+        ]
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Translate transcript segments into concise, natural spoken English for dubbing. "
+                        "Keep each line short enough to read comfortably within its duration_seconds "
+                        "at a calm pace; prefer simple wording over literal length. "
+                        "Preserve the input ids exactly. Return only JSON in this shape: "
+                        "[{\"id\": 0, \"text\": \"translated text\"}]."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "target_language": target_language,
+                            "segments": payload,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+        )
+        raw_text = response.choices[0].message.content or ""
+        translations = _parse_translation_json(raw_text)
+        by_id.update({int(item["id"]): str(item["text"]).strip() for item in translations})
 
-    by_id = {int(item["id"]): str(item["text"]).strip() for item in translations}
     missing = [index for index in range(len(segments)) if index not in by_id]
     if missing:
         raise RuntimeError(f"translation response is missing segment ids: {missing}")

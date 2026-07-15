@@ -9,23 +9,30 @@ description = "Download authorized YouTube videos, apply mosaic regions, transla
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "openai",
-  "opencv-python",
+  "numpy>=1.26,<2",
+  "openai==2.8.0",
+  "opencv-contrib-python==4.10.0.84",
+  "paddleocr==3.7.0",
+  "paddlepaddle==3.3.1",
+  "pandas>=2.2,<3",
+  "python-dotenv",
   "PyYAML",
   "yt-dlp",
 ]
 
 [project.optional-dependencies]
 dev = [
-  "pytest",
+  "pytest==7.4.4",
 ]
 
 [project.scripts]
 youtube-mosaic-translator = "youtube_mosaic_translator.cli:main"
 youtube-remove-subtitles = "youtube_mosaic_translator.remove_subtitles_cli:main"
+video-auto-maker = "youtube_mosaic_translator.auto_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+testpaths = ["tests"]

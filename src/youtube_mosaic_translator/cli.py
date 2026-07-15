@@ -12,8 +12,6 @@ try:
 except ImportError:
     pass
 
-from openai import OpenAI
-
 from .audio_translate import (
     correct_transcript,
     extract_audio,
@@ -22,14 +20,18 @@ from .audio_translate import (
     write_segments_json,
     write_translation_text,
 )
+from .auto_renderer import replace_dense_segments
+from .commands import probe_duration
 from .config import load_mosaic_config
-from .subtitle_detect import detect_subtitle_regions, detect_watermark_regions
+from .llm import client_for_provider
+from .subtitle_detect import analyze_chinese_text_regions, detect_subtitle_regions, detect_watermark_regions
 from .downloader import download_youtube_video
 from .mosaic import apply_mosaic
 from .subtitle_remover import VSR_INPAINT_MODES, default_vsr_path, default_vsr_python, remove_subtitles_with_vsr
 from .subtitles import write_srt
 from .tts import synthesize_dubbing_audio
 from .video_mux import mux_dubbed_video
+from .visual_text import overlay_visual_text_replacements, translate_visual_text_candidates
 
 
 def main() -> None:
@@ -98,9 +100,21 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("YMIN", "YMAX", "XMIN", "XMAX"),
         help="Subtitle/text area for VSR removal. Can be repeated for multiple areas.",
     )
+    parser.add_argument(
+        "--detect-chinese-text",
+        action="store_true",
+        help="Run OCR and mosaic all detected Chinese text regions.",
+    )
+    parser.add_argument("--ocr-sample-fps", type=float, default=1.0, help="OCR sampling rate for Chinese text cleanup.")
+    parser.add_argument(
+        "--replace-dense-chinese",
+        action="store_true",
+        help="Replace high-density Chinese text spans after mosaicing instead of leaving a heavily mosaiced scene.",
+    )
     parser.add_argument("--source-language", default="zh", help="Source audio language code.")
     parser.add_argument("--target-language", default="en", help="Target translation language code.")
     parser.add_argument("--tts-voice", default="alloy", help="OpenAI TTS voice name.")
+    parser.add_argument("--tts-speed", type=float, default=1.0, help="TTS tempo multiplier; lower is slower.")
     parser.add_argument(
         "--subtitle-mode",
         choices=["soft", "burn"],
@@ -182,9 +196,6 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         print(f"No-subtitles video: {no_subtitles_video}")
         return
 
-    if not os.getenv("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY is not set")
-
     regions = load_mosaic_config(args.mosaic_config) if args.mosaic_config else []
 
     print("Detecting subtitle regions...")
@@ -207,7 +218,38 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         print("  No watermarks detected.")
     regions = regions + watermarks
 
-    client = OpenAI()
+    dense_chinese_segments = []
+    visual_text_candidates = []
+    if args.detect_chinese_text:
+        print("Detecting Chinese text regions with OCR...")
+        chinese_analysis = analyze_chinese_text_regions(
+            source_video,
+            sample_fps=args.ocr_sample_fps,
+            cache_dir=work_dir / "ocr",
+            fallback_to_heuristics=False,
+        )
+        if chinese_analysis.regions:
+            print(f"  Found {len(chinese_analysis.regions)} Chinese text region(s).")
+        else:
+            print("  No Chinese OCR regions detected.")
+        if chinese_analysis.dense_segments:
+            print(f"  Found {len(chinese_analysis.dense_segments)} dense Chinese span(s).")
+        if chinese_analysis.visual_text_candidates:
+            print(f"  Found {len(chinese_analysis.visual_text_candidates)} visual Chinese text block(s).")
+        regions = regions + chinese_analysis.regions
+        dense_chinese_segments = chinese_analysis.dense_segments
+        visual_text_candidates = chinese_analysis.visual_text_candidates
+
+    client = client_for_provider("openai")
+    openai_model = os.getenv("OPENAI_MODEL") or args.translation_model
+    correction_model = os.getenv("OPENAI_MODEL") or args.correction_model
+    translation_model = os.getenv("OPENAI_MODEL") or args.translation_model
+    visual_text_replacements = translate_visual_text_candidates(
+        client,
+        visual_text_candidates,
+        target_language=args.target_language,
+        model=translation_model,
+    )
 
     whisper_prompt = args.whisper_prompt
 
@@ -224,7 +266,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
     )
 
     print("Correcting transcript...")
-    transcript_segments = correct_transcript(client, transcript_segments, model=args.correction_model)
+    transcript_segments = correct_transcript(client, transcript_segments, model=correction_model)
     transcript_json = write_segments_json(transcript_segments, output_dir / "transcript_source.json")
 
     print("Translating transcript...")
@@ -232,7 +274,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         client,
         transcript_segments,
         target_language=args.target_language,
-        model=args.translation_model,
+        model=translation_model,
     )
     translation_json = write_segments_json(translated_segments, output_dir / "translation_segments.json")
     translation_text = write_translation_text(translated_segments, output_dir / "translation.txt")
@@ -246,8 +288,10 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         translated_segments,
         voice=args.tts_voice,
         segment_dir=work_dir / "tts_segments",
-        output_path=output_dir / "english_dub.mp3",
+        output_path=output_dir / "english_dub.wav",
         model=args.tts_model,
+        speed=args.tts_speed,
+        timeline_duration=probe_duration(source_video),
     )
 
     if regions:
@@ -255,6 +299,23 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         video_for_mux = apply_mosaic(source_video, output_dir / "mosaic_video.mp4", regions)
     else:
         video_for_mux = source_video
+
+    if args.replace_dense_chinese and dense_chinese_segments:
+        print("Replacing dense Chinese text spans...")
+        video_for_mux = replace_dense_segments(
+            video_for_mux,
+            output_dir / "replaced_dense_chinese.mp4",
+            dense_chinese_segments,
+            work_dir=work_dir / "replace_segments",
+        )
+
+    if visual_text_replacements:
+        print("Overlaying translated visual text...")
+        video_for_mux = overlay_visual_text_replacements(
+            video_for_mux,
+            output_dir / "visual_text_translated.mp4",
+            visual_text_replacements,
+        )
 
     print("Combining video, dubbing audio, and subtitles...")
     final_video = mux_dubbed_video(

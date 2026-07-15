@@ -1,13 +1,510 @@
 from __future__ import annotations
 
+import json
+import re
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
+from .auto_models import DenseChineseSegment, VisualTextCandidate
 from .config import MosaicRegion
 
 # Morphological kernel reused across both detection passes.
 _KERNEL_3x3 = np.ones((3, 3), dtype=np.uint8)
+_CHINESE_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+PADDLEOCR_INSTALL_HINT = (
+    "PaddleOCR is required for Chinese text cleanup. Install project dependencies "
+    'with: python -m pip install -e ".[dev]". Then verify with: '
+    'python -c "import paddle; paddle.utils.run_check(); from paddleocr import PaddleOCR"'
+)
+
+
+class PaddleOCRUnavailableError(RuntimeError):
+    """Raised when Chinese OCR is required but PaddleOCR cannot be imported or initialized."""
+
+
+@dataclass(frozen=True)
+class ChineseTextDetection:
+    timestamp: float
+    text: str
+    confidence: float
+    x: int
+    y: int
+    width: int
+    height: int
+    area_fraction: float
+
+
+@dataclass(frozen=True)
+class ChineseTextAnalysis:
+    regions: list[MosaicRegion]
+    detections: list[ChineseTextDetection]
+    dense_segments: list[DenseChineseSegment]
+    visual_text_candidates: list[VisualTextCandidate]
+    stats: dict[str, Any]
+
+
+def analyze_chinese_text_regions(
+    video_path: Path,
+    *,
+    sample_fps: float = 1.0,
+    min_confidence: float = 0.45,
+    padding: int = 10,
+    block_size: int = 25,
+    dense_area_threshold: float = 0.06,
+    dense_min_duration: float = 0.6,
+    dense_time_padding: float = 0.25,
+    cache_dir: Path | None = None,
+    require_ocr: bool = False,
+    fallback_to_heuristics: bool = True,
+) -> ChineseTextAnalysis:
+    """
+    OCR every sampled frame, keep only recognized Chinese text, and classify
+    high-density spans as replacement candidates.
+
+    If PaddleOCR is unavailable and require_ocr is false, this can fall back
+    to subtitle/watermark heuristics for older callers.
+    """
+    try:
+        import cv2
+    except ImportError:
+        raise RuntimeError("opencv-contrib-python is required: pip install opencv-contrib-python")
+
+    cap = cv2.VideoCapture(str(video_path))
+    fps_src = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration = frame_count / fps_src if frame_count > 0 else 0.0
+    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    if duration <= 0 or frame_w <= 0 or frame_h <= 0:
+        cap.release()
+        return ChineseTextAnalysis(
+            regions=[],
+            detections=[],
+            dense_segments=[],
+            visual_text_candidates=[],
+            stats={},
+        )
+
+    ocr = _build_paddle_ocr(required=require_ocr)
+    if ocr is None:
+        cap.release()
+        fallback_regions = (
+            detect_subtitle_regions(video_path) + detect_watermark_regions(video_path)
+            if fallback_to_heuristics
+            else []
+        )
+        analysis = ChineseTextAnalysis(
+            regions=fallback_regions,
+            detections=[],
+            dense_segments=[],
+            visual_text_candidates=[],
+            stats={
+                "ocr_provider": "heuristic_fallback",
+                "duration": duration,
+                "frame_width": frame_w,
+                "frame_height": frame_h,
+                "region_count": len(fallback_regions),
+                "warning": "PaddleOCR is not available; Chinese-specific filtering was skipped.",
+            },
+        )
+        if cache_dir:
+            write_chinese_text_analysis(analysis, cache_dir)
+        return analysis
+
+    step = 1.0 / max(sample_fps, 0.1)
+    sample_times = [i * step for i in range(int(duration / step) + 1) if i * step <= duration]
+    detections: list[ChineseTextDetection] = []
+    dense_times: list[float] = []
+
+    for t in sample_times:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        frame_area = max(frame_w * frame_h, 1)
+        frame_area_fraction = 0.0
+        for item in _iter_ocr_items(ocr, frame):
+            text = item["text"].strip()
+            confidence = float(item["confidence"])
+            if confidence < min_confidence or not _CHINESE_RE.search(text):
+                continue
+            x0, y0, x1, y1 = _box_bounds(item["box"], frame_w, frame_h, padding)
+            width = x1 - x0
+            height = y1 - y0
+            if width <= 0 or height <= 0:
+                continue
+            area_fraction = (width * height) / frame_area
+            if not _is_visual_text_candidate(y0, y1, area_fraction, frame_h):
+                frame_area_fraction += area_fraction
+            detections.append(
+                ChineseTextDetection(
+                    timestamp=t,
+                    text=text,
+                    confidence=confidence,
+                    x=x0,
+                    y=y0,
+                    width=width,
+                    height=height,
+                    area_fraction=area_fraction,
+                )
+            )
+        if frame_area_fraction >= dense_area_threshold:
+            dense_times.append(t)
+
+    cap.release()
+
+    regions = _detections_to_regions(
+        detections,
+        duration=duration,
+        sample_step=step,
+        block_size=block_size,
+    )
+    visual_text_candidates = _detections_to_visual_text_candidates(
+        detections,
+        duration=duration,
+        frame_height=frame_h,
+        sample_step=step,
+    )
+    dense_segments = _dense_times_to_segments(
+        dense_times,
+        duration=duration,
+        dense_area_threshold=dense_area_threshold,
+        min_gap=max(step * 1.5, 0.5),
+        min_duration=dense_min_duration,
+        time_padding=dense_time_padding,
+    )
+    stats = {
+        "ocr_provider": "paddleocr",
+        "duration": duration,
+        "frame_width": frame_w,
+        "frame_height": frame_h,
+        "sample_fps": sample_fps,
+        "detection_count": len(detections),
+        "region_count": len(regions),
+        "visual_text_candidate_count": len(visual_text_candidates),
+        "dense_segment_count": len(dense_segments),
+        "max_area_fraction": max((d.area_fraction for d in detections), default=0.0),
+        "total_detection_area_fraction": sum(d.area_fraction for d in detections),
+    }
+    analysis = ChineseTextAnalysis(
+        regions=regions,
+        detections=detections,
+        dense_segments=dense_segments,
+        visual_text_candidates=visual_text_candidates,
+        stats=stats,
+    )
+    if cache_dir:
+        write_chinese_text_analysis(analysis, cache_dir)
+    return analysis
+
+
+def detect_chinese_text_regions(video_path: Path, **kwargs) -> list[MosaicRegion]:
+    return analyze_chinese_text_regions(video_path, **kwargs).regions
+
+
+def _dense_times_to_segments(
+    dense_times: list[float],
+    *,
+    duration: float,
+    dense_area_threshold: float,
+    min_gap: float,
+    min_duration: float,
+    time_padding: float,
+) -> list[DenseChineseSegment]:
+    return [
+        DenseChineseSegment(
+            start=max(0.0, start - time_padding),
+            end=min(duration, end + time_padding),
+            reason=f"Chinese text area exceeded {dense_area_threshold:.0%}",
+            action="replace_clip",
+        )
+        for start, end in _merge_segments(dense_times, min_gap=min_gap)
+        if end - start >= min_duration
+    ]
+
+
+def _detections_to_visual_text_candidates(
+    detections: list[ChineseTextDetection],
+    *,
+    duration: float,
+    frame_height: int,
+    sample_step: float,
+) -> list[VisualTextCandidate]:
+    candidates: list[VisualTextCandidate] = []
+    for detection in detections:
+        if not _is_visual_text_candidate(
+            detection.y,
+            detection.y + detection.height,
+            detection.area_fraction,
+            frame_height,
+        ):
+            continue
+        candidate = VisualTextCandidate(
+            start=max(0.0, detection.timestamp - sample_step / 2),
+            end=min(duration, detection.timestamp + sample_step / 2),
+            text=detection.text,
+            x=detection.x,
+            y=detection.y,
+            width=detection.width,
+            height=detection.height,
+        )
+        candidates = _merge_visual_text_candidate(candidates, candidate, sample_step)
+    return candidates
+
+
+def _merge_visual_text_candidate(
+    candidates: list[VisualTextCandidate],
+    candidate: VisualTextCandidate,
+    sample_step: float,
+) -> list[VisualTextCandidate]:
+    for index, existing in enumerate(candidates):
+        if (
+            candidate.text == existing.text
+            and candidate.start <= existing.end + sample_step
+            and _box_iou(candidate, existing) >= 0.20
+        ):
+            x0 = min(existing.x, candidate.x)
+            y0 = min(existing.y, candidate.y)
+            x1 = max(existing.x + existing.width, candidate.x + candidate.width)
+            y1 = max(existing.y + existing.height, candidate.y + candidate.height)
+            candidates[index] = VisualTextCandidate(
+                start=min(existing.start, candidate.start),
+                end=max(existing.end, candidate.end),
+                text=existing.text,
+                x=x0,
+                y=y0,
+                width=x1 - x0,
+                height=y1 - y0,
+            )
+            return candidates
+    return [*candidates, candidate]
+
+
+def _is_visual_text_candidate(
+    y0: int,
+    y1: int,
+    area_fraction: float,
+    frame_height: int,
+) -> bool:
+    center_y = (y0 + y1) / 2
+    return center_y <= frame_height * 0.68 and area_fraction >= 0.003
+
+
+def _box_iou(left: VisualTextCandidate, right: VisualTextCandidate) -> float:
+    x0 = max(left.x, right.x)
+    y0 = max(left.y, right.y)
+    x1 = min(left.x + left.width, right.x + right.width)
+    y1 = min(left.y + left.height, right.y + right.height)
+    inter = max(0, x1 - x0) * max(0, y1 - y0)
+    if inter == 0:
+        return 0.0
+    left_area = left.width * left.height
+    right_area = right.width * right.height
+    return inter / max(left_area + right_area - inter, 1)
+
+
+def write_chinese_text_analysis(analysis: ChineseTextAnalysis, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "ocr_raw.json").write_text(
+        json.dumps([asdict(item) for item in analysis.detections], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (output_dir / "ocr_regions.json").write_text(
+        json.dumps([asdict(item) for item in analysis.regions], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (output_dir / "ocr_stats.json").write_text(
+        json.dumps(
+            {
+                **analysis.stats,
+                "dense_segments": [asdict(item) for item in analysis.dense_segments],
+                "visual_text_candidates": [
+                    asdict(item) for item in analysis.visual_text_candidates
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _build_paddle_ocr(*, required: bool = False):
+    try:
+        import paddle  # noqa: F401
+        from paddleocr import PaddleOCR
+    except Exception as exc:
+        if required:
+            raise PaddleOCRUnavailableError(PADDLEOCR_INSTALL_HINT) from exc
+        return None
+
+    try:
+        return PaddleOCR(
+            text_detection_model_name="PP-OCRv5_mobile_det",
+            text_recognition_model_name="PP-OCRv5_mobile_rec",
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+        )
+    except TypeError:
+        try:
+            return PaddleOCR(use_angle_cls=False, lang="ch")
+        except Exception as exc:
+            if required:
+                raise PaddleOCRUnavailableError(
+                    f"Failed to initialize PaddleOCR. {PADDLEOCR_INSTALL_HINT}"
+                ) from exc
+            return None
+    except Exception as exc:
+        if required:
+            raise PaddleOCRUnavailableError(
+                f"Failed to initialize PaddleOCR. {PADDLEOCR_INSTALL_HINT}"
+            ) from exc
+        return None
+
+
+def _iter_ocr_items(ocr, frame) -> list[dict[str, Any]]:
+    try:
+        raw = ocr.predict(frame) if hasattr(ocr, "predict") else ocr.ocr(frame, cls=False)
+    except Exception:
+        return []
+    return list(_parse_ocr_payload(raw))
+
+
+def _parse_ocr_payload(raw) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if raw is None:
+        return items
+    if isinstance(raw, dict):
+        items.extend(_parse_ocr_dict(raw))
+        return items
+    if not isinstance(raw, list):
+        return items
+
+    for entry in raw:
+        if isinstance(entry, dict):
+            items.extend(_parse_ocr_dict(entry))
+        elif isinstance(entry, list):
+            # PaddleOCR v2 commonly returns [[box, (text, score)], ...],
+            # sometimes wrapped in one extra list.
+            if len(entry) == 2 and _looks_like_box(entry[0]):
+                text, score = _extract_text_score(entry[1])
+                items.append({"box": entry[0], "text": text, "confidence": score})
+            else:
+                items.extend(_parse_ocr_payload(entry))
+    return items
+
+
+def _parse_ocr_dict(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    texts = entry.get("rec_texts") or entry.get("texts") or []
+    scores = entry.get("rec_scores") or entry.get("scores") or []
+    boxes = (
+        entry.get("rec_polys")
+        or entry.get("dt_polys")
+        or entry.get("rec_boxes")
+        or entry.get("boxes")
+        or []
+    )
+    items: list[dict[str, Any]] = []
+    for index, text in enumerate(texts):
+        if index >= len(boxes):
+            continue
+        score = scores[index] if index < len(scores) else 1.0
+        items.append({"box": boxes[index], "text": str(text), "confidence": float(score)})
+    return items
+
+
+def _extract_text_score(value) -> tuple[str, float]:
+    if isinstance(value, (list, tuple)) and value:
+        text = str(value[0])
+        try:
+            score = float(value[1]) if len(value) > 1 else 1.0
+        except (TypeError, ValueError):
+            score = 1.0
+        return text, score
+    return str(value), 1.0
+
+
+def _looks_like_box(value) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) >= 4
+
+
+def _box_bounds(box, frame_w: int, frame_h: int, padding: int) -> tuple[int, int, int, int]:
+    points = np.array(box, dtype=np.float32).reshape(-1, 2)
+    x0 = max(0, int(np.floor(points[:, 0].min())) - padding)
+    y0 = max(0, int(np.floor(points[:, 1].min())) - padding)
+    x1 = min(frame_w, int(np.ceil(points[:, 0].max())) + padding)
+    y1 = min(frame_h, int(np.ceil(points[:, 1].max())) + padding)
+    return x0, y0, x1, y1
+
+
+def _detections_to_regions(
+    detections: list[ChineseTextDetection],
+    *,
+    duration: float,
+    sample_step: float,
+    block_size: int,
+) -> list[MosaicRegion]:
+    raw = [
+        MosaicRegion(
+            start=max(0.0, detection.timestamp - sample_step / 2),
+            end=min(duration, detection.timestamp + sample_step / 2),
+            x=detection.x,
+            y=detection.y,
+            width=detection.width,
+            height=detection.height,
+            block_size=block_size,
+        )
+        for detection in detections
+    ]
+    if not raw:
+        return []
+
+    merged: list[MosaicRegion] = []
+    for region in sorted(raw, key=lambda item: (item.start, item.y, item.x)):
+        match_index = next(
+            (
+                index
+                for index, existing in enumerate(merged)
+                if region.start <= existing.end + sample_step
+                and _region_iou(region, existing) >= 0.25
+            ),
+            None,
+        )
+        if match_index is None:
+            merged.append(region)
+            continue
+        existing = merged[match_index]
+        x0 = min(existing.x, region.x)
+        y0 = min(existing.y, region.y)
+        x1 = max(existing.x + existing.width, region.x + region.width)
+        y1 = max(existing.y + existing.height, region.y + region.height)
+        merged[match_index] = MosaicRegion(
+            start=min(existing.start, region.start),
+            end=max(existing.end, region.end),
+            x=x0,
+            y=y0,
+            width=x1 - x0,
+            height=y1 - y0,
+            block_size=block_size,
+        )
+    return merged
+
+
+def _region_iou(left: MosaicRegion, right: MosaicRegion) -> float:
+    x0 = max(left.x, right.x)
+    y0 = max(left.y, right.y)
+    x1 = min(left.x + left.width, right.x + right.width)
+    y1 = min(left.y + left.height, right.y + right.height)
+    inter = max(0, x1 - x0) * max(0, y1 - y0)
+    if inter == 0:
+        return 0.0
+    left_area = left.width * left.height
+    right_area = right.width * right.height
+    return inter / max(left_area + right_area - inter, 1)
 
 
 def detect_subtitle_regions(
@@ -32,7 +529,7 @@ def detect_subtitle_regions(
     try:
         import cv2
     except ImportError:
-        raise RuntimeError("opencv-python is required: pip install opencv-python")
+        raise RuntimeError("opencv-contrib-python is required: pip install opencv-contrib-python")
 
     cap = cv2.VideoCapture(str(video_path))
     fps_src = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -242,7 +739,7 @@ def detect_watermark_regions(
     try:
         import cv2
     except ImportError:
-        raise RuntimeError("opencv-python is required: pip install opencv-python")
+        raise RuntimeError("opencv-contrib-python is required: pip install opencv-contrib-python")
 
     cap = cv2.VideoCapture(str(video_path))
     fps_src = cap.get(cv2.CAP_PROP_FPS) or 30.0

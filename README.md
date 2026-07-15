@@ -9,18 +9,40 @@ Use this only for videos you own or have permission to download and transform.
 - Python 3.11+
 - `ffmpeg` and `ffprobe` available on `PATH`
 - An OpenAI API key in `OPENAI_API_KEY`
+- PaddleOCR/PaddlePaddle for automatic Chinese text cleanup.
 - For automatic hard-subtitle removal: the cloned `third_party/video-subtitle-remover` project and its own AI dependencies.
 
 Install dependencies:
 
 ```bash
-python -m pip install -e ".[dev]"
+python -m venv .venv
+.venv/bin/python -m pip install --upgrade pip setuptools wheel
+.venv/bin/python -m pip install -e ".[dev]"
+```
+
+Verify PaddleOCR after installation:
+
+```bash
+.venv/bin/python -c "import paddle; paddle.utils.run_check(); from paddleocr import PaddleOCR"
+```
+
+Run tests from the virtual environment:
+
+```bash
+.venv/bin/python -m pytest -q
 ```
 
 Configure your API key:
 
 ```bash
 export OPENAI_API_KEY="sk-..."
+```
+
+Optional keys for fully automatic video generation:
+
+```bash
+export DEEPSEEK_API_KEY="..."
+export PEXELS_API_KEY="..."
 ```
 
 ## Remove YouTube Hard Subtitles
@@ -82,6 +104,41 @@ youtube-mosaic-translator \
   --output-dir output
 ```
 
+## Fully Automatic Video Maker
+
+Generate a new video from a question or topic:
+
+```bash
+video-auto-maker generate \
+  --question "Why do batteries degrade over time?" \
+  --duration 60 \
+  --target-language en \
+  --output-dir output/battery_video
+```
+
+Translate an existing Chinese video into a cleaned English-dubbed video:
+
+```bash
+video-auto-maker translate-existing \
+  --input input.mp4 \
+  --target-language en \
+  --output-dir output/translated_video
+```
+
+`translate-existing` requires PaddleOCR. If PaddleOCR or PaddlePaddle is missing, the command stops with an installation hint instead of producing an uncleaned video.
+
+Batch mode accepts JSONL. Each line can be either a string question, a `{"question": "..."}` job, or an `{"input": "video.mp4"}` existing-video job:
+
+```bash
+video-auto-maker batch --manifest questions.jsonl --output-dir output/batch
+```
+
+Model routing defaults:
+
+- DeepSeek: script writing, scene planning, replacement planning.
+- OpenAI: transcription, transcript correction, translation, TTS.
+- Local tools: OCR cleanup, mosaic, VSR, FFmpeg rendering.
+
 By default, subtitles are added as a selectable subtitle track. To burn subtitles into the video:
 
 ```bash
@@ -96,7 +153,7 @@ youtube-mosaic-translator \
 
 - `output/final_en_dub.mp4`: final mosaic video with English dubbing and subtitles
 - `output/mosaic_video.mp4`: video-only mosaic result
-- `output/english_dub.mp3`: generated English TTS audio
+- `output/english_dub.wav`: generated English TTS audio
 - `output/subtitles_en.srt`: generated English subtitles
 - `output/transcript_source.json`: original source transcription segments
 - `output/translation_segments.json`: translated segment data
@@ -105,4 +162,4 @@ youtube-mosaic-translator \
 
 ## Notes
 
-The MVP synthesizes each translated segment and concatenates the generated audio in sequence. This produces a usable English-dubbed video, but it does not guarantee lip sync or exact duration alignment with the original speech. Future improvements can add speed adjustment, silence padding, speaker separation, or more precise timeline alignment.
+The pipeline places each translated TTS segment on the original timeline. Overlong segments are tempo-adjusted and capped to their available time window to reduce overlap with the next sentence, but very dense speech can still sound compressed if the translation is too long.
